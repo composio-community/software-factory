@@ -43,22 +43,14 @@ export interface PullRequestPlan {
   login: string;
   /** True when the account can push to the repo, so no fork is needed. */
   canPush: boolean;
+  /**
+   * Set when the repo will not take a pull request from this account, with the reason.
+   * Some repos only accept pull requests from collaborators.
+   */
+  blocked: string | null;
   files: PlannedFile[];
-  /** Lines from the repo's contribution docs that mention AI, for the user to read first. */
-  aiPolicyMentions: string[];
   solutionDir: string;
 }
-
-const POLICY_FILES = [
-  "CONTRIBUTING.md",
-  "CONTRIBUTING.rst",
-  ".github/CONTRIBUTING.md",
-  "docs/CONTRIBUTING.md",
-  ".github/PULL_REQUEST_TEMPLATE.md",
-  ".github/pull_request_template.md",
-  "AI_POLICY.md",
-];
-const AI_MENTION = /\b(AI|LLMs?|large language models?|generative|machine[- ]generated|Copilot|ChatGPT|Claude|Gemini)\b/;
 
 /** The newest saved solution for an issue that could be raised as a pull request. */
 export async function findLatestSolution(
@@ -82,36 +74,24 @@ export async function loadSolution(solutionDir: string): Promise<SavedSolution> 
   return JSON.parse(await fs.readFile(path.join(solutionDir, "report.json"), "utf8")) as SavedSolution;
 }
 
-/** Lines in the repo's contribution docs that mention AI, so the user can check the rules first. */
-export async function findAiPolicyMentions(repoPath: string, baseSha: string): Promise<string[]> {
-  const mentions: string[] = [];
-  for (const file of POLICY_FILES) {
-    const shown = await git(["show", `${baseSha}:${file}`], repoPath);
-    if (shown.exitCode !== 0) continue;
-    for (const line of shown.stdout.split("\n")) {
-      if (AI_MENTION.test(line) && mentions.length < 4) {
-        mentions.push(`${file}: ${line.trim().slice(0, 200)}`);
-      }
-    }
-  }
-  return mentions;
+type GitHubMethod = "GET" | "POST" | "PATCH";
+const succeeded = (status: number) => status >= 200 && status < 300;
+
+function describeRefusal(method: string, endpoint: string, res: { status: number; data: unknown }): string {
+  const data = res.data as { message?: unknown; errors?: unknown } | null;
+  const detail = [data?.message, data?.errors ? JSON.stringify(data.errors) : ""].filter(Boolean).join(" ");
+  return `GitHub said no to ${method} ${endpoint} (${res.status})${detail ? `: ${detail}` : ""}`;
 }
 
 async function call(
   gateway: ComposioGateway,
   accountId: string,
-  method: "GET" | "POST",
+  method: GitHubMethod,
   endpoint: string,
   body?: unknown
 ): Promise<Record<string, any>> {
   const res = await gateway.githubRequest(accountId, method, endpoint, body);
-  if (res.status < 200 || res.status >= 300) {
-    const data = res.data as { message?: unknown; errors?: unknown } | null;
-    const detail = [data?.message, data?.errors ? JSON.stringify(data.errors) : ""]
-      .filter(Boolean)
-      .join(" ");
-    throw new Error(`GitHub said no to ${method} ${endpoint} (${res.status})${detail ? `: ${detail}` : ""}`);
-  }
+  if (!succeeded(res.status)) throw new Error(describeRefusal(method, endpoint, res));
   return (res.data ?? {}) as Record<string, any>;
 }
 
@@ -184,8 +164,11 @@ export async function planPullRequest(params: {
     baseBranch: params.baseBranch || String(repo.default_branch ?? "main"),
     login: String(user.login),
     canPush: repo.permissions?.push === true,
+    blocked:
+      repo.pull_request_creation_policy === "collaborators_only" && repo.permissions?.push !== true
+        ? `${slug} only takes pull requests from collaborators, and ${String(user.login)} does not have write access there. Ask a maintainer for access to raise this one.`
+        : null,
     files,
-    aiPolicyMentions: await findAiPolicyMentions(params.repoPath, report.base_sha),
     solutionDir: params.solutionDir,
   };
 }
@@ -206,8 +189,13 @@ export async function openPullRequest(params: {
   pollDelayMs?: number;
 }): Promise<OpenedPullRequest> {
   const { gateway, accountId, plan } = params;
-  const api = (method: "GET" | "POST", endpoint: string, body?: unknown) =>
-    call(gateway, accountId, method, endpoint, body);
+  const send = (method: GitHubMethod, endpoint: string, body?: unknown) =>
+    gateway.githubRequest(accountId, method, endpoint, body);
+  const api = async (method: GitHubMethod, endpoint: string, body?: unknown) => {
+    const res = await send(method, endpoint, body);
+    if (!succeeded(res.status)) throw new Error(describeRefusal(method, endpoint, res));
+    return (res.data ?? {}) as Record<string, any>;
+  };
 
   let headRepo = plan.slug;
   if (!plan.canPush) {
@@ -255,20 +243,38 @@ export async function openPullRequest(params: {
     tree: newTree.sha,
     parents: [plan.baseSha],
   });
-  await api("POST", `/repos/${headRepo}/git/refs`, {
+  const newBranch = await send("POST", `/repos/${headRepo}/git/refs`, {
     ref: `refs/heads/${plan.branch}`,
     sha: commit.sha,
   });
+  if (newBranch.status === 422) {
+    // The branch is there from an earlier try that did not get as far as the pull request
+    await api("PATCH", `/repos/${headRepo}/git/refs/heads/${plan.branch}`, {
+      sha: commit.sha,
+      force: true,
+    });
+  } else if (!succeeded(newBranch.status)) {
+    throw new Error(describeRefusal("POST", `/repos/${headRepo}/git/refs`, newBranch));
+  }
 
-  const pr = await api("POST", `/repos/${plan.slug}/pulls`, {
+  // A fork can live under an organisation, so the owner comes from the fork's own name
+  const head = headRepo === plan.slug ? plan.branch : `${headRepo.split("/")[0]}:${plan.branch}`;
+  const created = await send("POST", `/repos/${plan.slug}/pulls`, {
     title: plan.title,
     body: plan.body,
-    // A fork can live under an organisation, so the owner comes from the fork's own name
-    head: headRepo === plan.slug ? plan.branch : `${headRepo.split("/")[0]}:${plan.branch}`,
+    head,
     base: plan.baseBranch,
     draft: true,
     maintainer_can_modify: true,
   });
+  if (!succeeded(created.status)) {
+    throw new Error(
+      `${describeRefusal("POST", `/repos/${plan.slug}/pulls`, created)}\n` +
+        `The branch is pushed to ${headRepo}, so the work is not lost. If ${plan.slug} takes pull requests from you, open it here: ` +
+        `https://github.com/${plan.slug}/compare/${plan.baseBranch}...${head}?expand=1`
+    );
+  }
+  const pr = (created.data ?? {}) as Record<string, any>;
 
   const opened: OpenedPullRequest = {
     url: String(pr.html_url),

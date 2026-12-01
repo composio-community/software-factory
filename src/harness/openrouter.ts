@@ -13,40 +13,23 @@ import type {
 
 export const DEFAULT_OPENROUTER_MODEL = "google/gemini-4-neon";
 
-/**
- * A reminder for an agent that is using up its budget. An agent left alone can spend a whole
- * run reading and experimenting and never write the fix, so it is told once when a good
- * part of the budget is gone and once more near the end. Returns null when nothing is due.
- *
- * The budget is the spend limit when there is one. Turns stand in for it otherwise.
- */
-export function budgetNudge(state: {
-  spentUsd: number;
-  limitUsd: number;
-  turn: number;
-  filesEdited: number;
-  /** Which of the two reminders have gone out already. */
-  sent: ReadonlySet<"early" | "late">;
-}): { kind: "early" | "late"; text: string } | null {
-  const used = state.limitUsd > 0 ? state.spentUsd / state.limitUsd : state.turn / 100;
-  const percent = Math.round(used * 100);
-  if (!state.sent.has("late") && used >= 0.75) {
-    return {
-      kind: "late",
-      text:
-        state.filesEdited === 0
-          ? `[Budget notice: about ${percent}% of your budget is used and no file has changed. Make your best fix right now. A run that changes nothing counts as a failure.]`
-          : `[Budget notice: about ${percent}% of your budget is used. Finish up: run the tests once more and give your final message.]`,
-    };
-  }
-  if (!state.sent.has("early") && !state.sent.has("late") && used >= 0.4 && state.filesEdited === 0) {
-    return {
-      kind: "early",
-      text: `[Budget notice: about ${percent}% of your budget is used and you have not changed any file. You have explored enough. Write the fix now, then run the tests.]`,
-    };
-  }
-  return null;
+/** The commit a working copy is on, or null when it is not a git checkout. */
+async function gitHead(cwd: string): Promise<string | null> {
+  const res = await execFileCmd("git", ["rev-parse", "HEAD"], { cwd, timeoutSeconds: 20 });
+  return res.exitCode === 0 ? res.stdout.trim() : null;
 }
+
+/**
+ * True when the working copy differs from how the run found it: uncommitted edits, new
+ * files, or new commits. Covers changes made with shell commands as well as the edit tools.
+ */
+async function workingCopyChanged(cwd: string, startingHead: string | null): Promise<boolean> {
+  if (startingHead === null) return false;
+  const status = await execFileCmd("git", ["status", "--porcelain"], { cwd, timeoutSeconds: 30 });
+  if (status.exitCode !== 0) return false;
+  return status.stdout.trim() !== "" || (await gitHead(cwd)) !== startingHead;
+}
+
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1";
 const HARD_TURN_CEILING = 400;
 // One model call may think for a while, but a stalled connection must not hang the run
@@ -415,13 +398,14 @@ export class OpenRouterHarness implements AgentHarness {
     this.defaultModel =
       options?.defaultModel ?? process.env.FACTORY_MODEL ?? DEFAULT_OPENROUTER_MODEL;
     // No turn cap by default: a fixed cap cut most real-issue runs short before they finished.
-    // The spend guard below is what stops a runaway agent.
+    // A run ends when the agent says it is done, at an optional turn or spend limit the user
+    // sets, or at a hard ceiling of turns that no real run comes near.
     const envTurns = Number.parseInt(process.env.FACTORY_MAX_TURNS ?? "", 10);
     this.maxTurns = options?.maxTurns ?? (envTurns > 0 ? envTurns : Number.POSITIVE_INFINITY);
     const envCost = Number.parseFloat(process.env.FACTORY_MAX_COST_USD ?? "");
+    // No spend limit unless the user sets one. 0 means none.
     this.maxCostUsd =
-      // $2 default: the longest real-issue runs that finished on their own cost about $1.25
-      options?.maxCostUsd ?? (Number.isFinite(envCost) && envCost >= 0 ? envCost : 2);
+      options?.maxCostUsd ?? (Number.isFinite(envCost) && envCost > 0 ? envCost : 0);
   }
 
   private resolveKey(): string {
@@ -515,7 +499,8 @@ export class OpenRouterHarness implements AgentHarness {
 
     let lastText = "";
     let filesEdited = 0;
-    const nudgesSent = new Set<"early" | "late">();
+    let emptyFinishes = 0;
+    const startingHead = options.policy === "implement" ? await gitHead(options.cwd) : null;
 
     // Even with no configured cap, stop a loop that could never end if the provider
     // does not report cost and so the spend guard has nothing to count.
@@ -601,6 +586,26 @@ export class OpenRouterHarness implements AgentHarness {
       }
 
       const toolCalls = msg.tool_calls ?? [];
+      if (
+        toolCalls.length === 0 &&
+        options.policy === "implement" &&
+        emptyFinishes < 2 &&
+        filesEdited === 0 &&
+        !(await workingCopyChanged(options.cwd, startingHead))
+      ) {
+        // It was asked to change code and is stopping with nothing changed. Models do this
+        // after a long read-through, or in answer to a budget reminder. Send it back once
+        // or twice before taking no for an answer.
+        emptyFinishes++;
+        messages.push({ role: "assistant", content: msg.content ?? "" });
+        messages.push({
+          role: "user",
+          content:
+            "[You stopped without changing any file, so nothing is fixed yet. Do not summarize. Use edit_file or write_file now to make the fix and add its test, then run the tests.]",
+        });
+        options.onEvent?.({ type: "status", message: "Agent stopped with nothing changed; sent back to work." });
+        continue;
+      }
       if (toolCalls.length === 0) {
         let structuredOutput: T | undefined;
         if (options.jsonSchema) {
@@ -645,21 +650,6 @@ export class OpenRouterHarness implements AgentHarness {
           tool_call_id: tc.id,
           content: result.output,
         });
-      }
-
-      if (options.policy === "implement") {
-        const nudge = budgetNudge({
-          spentUsd: usage.cost_usd ?? 0,
-          limitUsd: this.maxCostUsd,
-          turn,
-          filesEdited,
-          sent: nudgesSent,
-        });
-        if (nudge) {
-          nudgesSent.add(nudge.kind);
-          messages.push({ role: "user", content: nudge.text });
-          options.onEvent?.({ type: "status", message: nudge.text });
-        }
       }
 
       if (

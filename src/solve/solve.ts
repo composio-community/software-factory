@@ -20,9 +20,9 @@ import {
   describeExistingPr,
   findOpenLinkedPrs,
   MAX_PRS_CHECKED,
-  uncheckedPr,
   type ExistingPr,
 } from "./existing-prs.js";
+import { findScopedTestCommand } from "./scope.js";
 import { verifyChange } from "./verify.js";
 
 /**
@@ -266,6 +266,8 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
   let fullPatch = "";
   let testOnlyPatch = "";
   let baselineSeconds = 0;
+  /** A narrower test command already seen to pass on clean code, found while checking a pull request. */
+  let knownScopedCommand: string | null = null;
   try {
     log(`Preparing a clean copy at ${baseSha.slice(0, 8)}...`);
     const installRes = await installDependencies(profile, sandboxDir);
@@ -301,13 +303,27 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
       if (linked.length > MAX_PRS_CHECKED) {
         log(`Checking the ${MAX_PRS_CHECKED} newest.`);
       }
+      // With no usable full suite, each pull request is checked with the tests of the
+      // package it touches. A model proposes that command and it must pass on clean code.
+      const scopedCommandFor = result.full_suite_usable
+        ? undefined
+        : async (files: string[]): Promise<string | null> => {
+            const found = await findScopedTestCommand({
+              cleanCopyDir: sandboxDir,
+              files,
+              profile,
+              harness: options.harness,
+              model,
+            });
+            result.cost_usd = (result.cost_usd ?? 0) + found.costUsd;
+            result.total_tokens += found.tokens;
+            if (found.command) {
+              knownScopedCommand ??= found.command;
+              baselineSeconds = Math.max(baselineSeconds, found.seconds);
+            }
+            return found.command;
+          };
       for (const pr of linked.slice(0, MAX_PRS_CHECKED)) {
-        if (!result.full_suite_usable) {
-          result.existing_prs.push(
-            uncheckedPr(pr, "The repo's full test suite cannot be run here, so it was not checked.")
-          );
-          continue;
-        }
         log(`Checking #${pr.number} (${pr.title})...`);
         const { assessment, costUsd, tokens } = await assessPr({
           repoPath: options.repoPath,
@@ -320,6 +336,7 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
           harness: options.harness,
           prRemote: options.prRemote,
           model,
+          scopedCommandFor,
         });
         result.existing_prs.push(assessment);
         result.cost_usd = (result.cost_usd ?? 0) + costUsd;
@@ -349,7 +366,7 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     }
 
     // 4. The agent
-    log(`Running the agent (${options.harness.name}, ${model})...`);
+    log(`Running the agent (${model})...`);
     const solverRes = await options.harness.run({
       prompt:
         buildSolverPrompt(
@@ -359,10 +376,10 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
           await store.loadOverrides()
         ) +
         "\n\nAdd or update a test that fails before your fix and passes after it. A test for a hang or deadlock must fail quickly on the unfixed code: give it its own short timeout, and do not let its cleanup wait on the thing that is stuck. The change will be proposed to the maintainers, so keep it small and match the repository's style." +
-        "\n\nYou have a limited budget. Reproduce the problem, write the fix and its test, check them, and stop. Do not explore edge cases the issue does not ask about." +
+        "\n\nStay on the issue: reproduce the problem, write the fix and its test, check them, and stop. Do not explore edge cases the issue does not ask about." +
         (result.full_suite_usable
           ? `\n\nYour tests will be checked by running \`${profile.test_cmd}\`. If that command does not run the tests you add, for example because the repository has no test suite yet, set up the smallest standard way to run them and put this on the last line of your final message: \`Test command: <the command>\`. Leave that line out when the command above already runs them.`
-          : `\n\nThe repository's full test command (\`${profile.test_cmd}\`) does not pass in a clean checkout on this machine, so it cannot be used to check your work. Find the narrowest standard command that runs the whole test suite of the package or module you change, for example that package's own test script. Confirm it passes before you change anything, put your new test where it will run, and put this on the last line of your final message: \`Test command: <the command>\`. Without that line your fix cannot be verified.`) +
+          : `\n\nThe repository's full test command (\`${profile.test_cmd}\`) does not pass in a clean checkout on this machine, so it cannot be used to check your work. Find the narrowest standard command that runs the whole test suite of the package or module you change, for example that package's own test script. Confirm it passes before you change anything, put your new test where it will run, and put this on the last line of your final message: \`Test command: <the command>\`. Without that line your fix cannot be verified.${knownScopedCommand ? ` One command known to pass here is \`${knownScopedCommand}\`; use it if it covers the code you change.` : ""}`) +
         "\n\nYour final message becomes the pull request description. Write two short paragraphs in plain prose: what was wrong, and what you changed. Leave out headings, the list of commands you ran and their results; verification is added separately." +
         priorAttempts,
       cwd: sandboxDir,
@@ -375,6 +392,9 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     agentSummary = declared.text;
     if (declared.command && (declared.command !== profile.test_cmd || !result.full_suite_usable)) {
       result.added_test_cmd = declared.command;
+    } else if (!result.full_suite_usable && knownScopedCommand) {
+      // The agent named no command (it may have been cut short), but one is already known to work
+      result.added_test_cmd = knownScopedCommand;
     }
     result.solver_status = solverRes.status;
     if (solverRes.usage.cost_usd !== undefined || result.cost_usd !== null) {

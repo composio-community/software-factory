@@ -52,13 +52,9 @@ npm link    # makes the `software-factory` command available everywhere
 software-factory doctor
 ```
 
-`doctor` checks everything a run needs and, if something is missing, tells you the one step that fixes it. There is nothing to configure first:
+The agent runs through the [Antigravity CLI](https://antigravity.google/docs/getting-started/) (`agy`), so install it and sign in once. It uses Gemini 4 Neon when your sign-in offers it and Gemini 4 Hydrogen otherwise. `doctor` checks everything a run needs and, if something is missing, tells you the one step that fixes it.
 
-- **The agent runs through the [Antigravity CLI](https://antigravity.google/docs/getting-started/) (`agy`).** Install it and sign in once.
-- **The model is picked for you.** Gemini 4 Neon is used when your sign-in offers it, and Gemini 4 Hydrogen otherwise. Neon comes with paid Google AI Pro, Ultra and Enterprise sign-ins, and a `GEMINI_API_KEY` in `.env` makes it available on any other.
-- **No `agy`? Use [OpenRouter](https://openrouter.ai).** Put `OPENROUTER_API_KEY` in `.env` and it is used on its own whenever `agy` is not available.
-
-To change any of this, copy `.env.example` to `.env` and edit it.
+Prefer [OpenRouter](https://openrouter.ai)? Copy `.env.example` to `.env`, add `OPENROUTER_API_KEY` and set `FACTORY_HARNESS=openrouter`. With a key in place, OpenRouter is also used on its own whenever `agy` is not available.
 
 ### 3. Run It
 
@@ -178,12 +174,11 @@ Set these in `.env` or your shell. Everything in `.env` is kept out of the comma
 
 | Variable | Purpose |
 | --- | --- |
-| `FACTORY_HARNESS` | Agent backend: `agy` (default) or `openrouter`. If `agy` cannot be used and an OpenRouter key is set, OpenRouter is used. |
-| `FACTORY_MODEL` | Model to use, for example `gemini-4-neon-high`. Unset, `agy` picks Neon when your sign-in offers it and Hydrogen otherwise. A model your sign-in does not offer is replaced with one it does. |
-| `GEMINI_API_KEY` | Optional. Makes Gemini 4 Neon available to `agy` on sign-ins that do not include it. |
+| `FACTORY_HARNESS` | Agent backend: `agy` (default) or `openrouter`. If the one you prefer cannot be used and the other can, the other is used. |
+| `FACTORY_MODEL` | Model to use. On `agy` it defaults to Neon when your sign-in offers it and Hydrogen otherwise. On `openrouter` it defaults to `google/gemini-4-neon`. |
 | `AGY_BIN` | Path to the Antigravity CLI, if it is not on your `PATH`. |
-| `OPENROUTER_API_KEY` | Needed for the `openrouter` backend. |
-| `FACTORY_MAX_COST_USD` | Spend limit per agent run on `openrouter`. Defaults to 2, and 0 turns it off. |
+| `OPENROUTER_API_KEY` | Needed for the `openrouter` backend. Get one at https://openrouter.ai/keys. |
+| `FACTORY_MAX_COST_USD` | Optional. Stops an agent run once it has spent this many dollars on `openrouter`. No limit by default. |
 | `FACTORY_MAX_TURNS` | Optional cap on tool-call turns per agent run on `openrouter`. |
 | `FACTORY_SOLVER_TIMEOUT_SECONDS` | Optional time limit per agent run. No limit by default. |
 | `FACTORY_INSTALL_TIMEOUT_SECONDS` | Time allowed for one dependency install. Defaults to 900. |

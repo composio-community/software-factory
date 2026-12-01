@@ -292,7 +292,7 @@ export async function runSelfEvolution(
     const pastLog = await store.loadEvolutionLog();
     const pastRejected = pastLog.filter((e) => !e.accepted);
 
-    log(`Analyzing failures & taste gaps with ${options.harness.name} (${model})...`);
+    log(`Analyzing failures and taste gaps (${model})...`);
     const strategistRes = await options.harness.run<unknown>({
       prompt: buildEvolutionPrompt({
         profile: snapshot.profile,

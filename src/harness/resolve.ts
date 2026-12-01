@@ -28,12 +28,13 @@ export interface ResolveBackendOptions {
 }
 
 /**
- * Picks the agent backend and model so that a first run works without any settings.
+ * Picks the agent backend and model so that a first run works with as little setup as possible.
  *
- * - `agy` is the default. With no model chosen it uses Gemini 4 Neon when the sign-in
- *   offers it, and the best model on offer otherwise.
- * - If `agy` cannot be used and an OpenRouter key is set, OpenRouter is used and a note
- *   says so. A backend named with `--harness` is never swapped for another.
+ * - `agy` (the Antigravity CLI) is the default. With no model chosen it uses Gemini 4 Neon
+ *   when the sign-in offers it, and the best model on offer otherwise.
+ * - `openrouter` is the other backend and needs only `OPENROUTER_API_KEY`.
+ * - When the preferred backend cannot be used and the other one can, the other one is used
+ *   and a note says so. A backend named with `--harness` is never swapped for another.
  * - A `FACTORY_MODEL` the backend does not offer is replaced with one it does, with a note.
  *   A model given with `-m` is passed through as it is.
  * - When nothing can work, the error says the step that fixes it.
@@ -44,6 +45,11 @@ export async function resolveBackend(options: ResolveBackendOptions = {}): Promi
   const flag = options.harness?.trim().toLowerCase();
   const wanted = (flag || env.FACTORY_HARNESS?.trim() || "agy").toLowerCase();
   const notes: string[] = [];
+  const hasOpenRouterKey = Boolean(env.OPENROUTER_API_KEY);
+
+  if (wanted !== "openrouter" && wanted !== "agy" && wanted !== "antigravity") {
+    throw new Error(`Unknown harness "${wanted}". Use agy or openrouter.`);
+  }
 
   const useOpenRouter = (): BackendChoice => {
     // A model id written for agy means nothing to OpenRouter, whose ids look like "vendor/model"
@@ -52,26 +58,63 @@ export async function resolveBackend(options: ResolveBackendOptions = {}): Promi
     return { harness: new OpenRouterHarness({ defaultModel: model }), model, notes };
   };
 
-  if (wanted === "openrouter") {
-    if (required && !env.OPENROUTER_API_KEY) {
+  const probe = options.agyProbe ?? new AgyHarness();
+  const useAgy = (offered: string[]): BackendChoice => {
+    // A base id such as "gemini-4-neon" stands for the listed "gemini-4-neon-high" and its siblings
+    const isOffered = (id: string) =>
+      offered.length === 0 || offered.some((listed) => listed === id || listed.startsWith(`${id}-`));
+
+    let model = options.model?.trim();
+    if (model && !isOffered(model)) {
+      // Asked for by name, so say no now instead of failing minutes into a run
       throw new Error(
-        "OPENROUTER_API_KEY is not set. Add it to .env (get one at https://openrouter.ai/keys), or remove FACTORY_HARNESS to use the Antigravity CLI."
+        `The model "${model}" is not offered by agy for this sign-in. On offer: ${offered.join(", ")}.` +
+          (/neon/i.test(model) ? `\n${NEON_HELP}` : "")
       );
     }
-    return useOpenRouter();
-  }
-  if (wanted !== "agy" && wanted !== "antigravity") {
-    throw new Error(`Unknown harness "${wanted}". Use agy or openrouter.`);
+    if (!model) {
+      // An OpenRouter id ("vendor/model") left in the settings means nothing to agy
+      const fromEnv = env.FACTORY_MODEL?.trim();
+      if (fromEnv && isOffered(fromEnv)) {
+        model = fromEnv;
+      } else {
+        model = pickAgyModel(offered);
+        if (fromEnv && !fromEnv.includes("/")) {
+          notes.push(
+            `FACTORY_MODEL=${fromEnv} is not offered by agy for this sign-in, so ${model} is used. Run \`agy models\` to see what is.`
+          );
+        }
+      }
+    }
+    return {
+      harness: new AgyHarness({ defaultModel: model, useSandbox: options.sandbox !== false }),
+      model,
+      notes,
+    };
+  };
+
+  if (wanted === "openrouter") {
+    if (hasOpenRouterKey || !required) return useOpenRouter();
+    const keyHelp = "OPENROUTER_API_KEY is not set. Add it to .env (get one at https://openrouter.ai/keys).";
+    if (flag) throw new Error(keyHelp);
+    // No key, and OpenRouter was not insisted on: a signed-in Antigravity CLI will do
+    const offered = await probe.listModels();
+    if (offered.length > 0) {
+      notes.push("OPENROUTER_API_KEY is not set, so the Antigravity CLI you are signed in to is used instead.");
+      return useAgy(offered);
+    }
+    throw new Error(
+      `${keyHelp} Or install the Antigravity CLI from ${AGY_INSTALL_URL}, sign in, and remove FACTORY_HARNESS from .env.`
+    );
   }
 
-  const probe = options.agyProbe ?? new AgyHarness();
   const offered = await probe.listModels();
   if (offered.length === 0 && required) {
     const installed = await probe.isInstalled();
     const problem = installed
       ? "The Antigravity CLI (agy) is installed but offered no models."
       : "The Antigravity CLI (agy) is not installed.";
-    if (!flag && env.OPENROUTER_API_KEY) {
+    if (!flag && hasOpenRouterKey) {
       notes.push(`${problem} Using OpenRouter with your OPENROUTER_API_KEY instead.`);
       return useOpenRouter();
     }
@@ -81,37 +124,5 @@ export async function resolveBackend(options: ResolveBackendOptions = {}): Promi
         : `${problem} Install it from ${AGY_INSTALL_URL} and sign in. Or add OPENROUTER_API_KEY to .env to use OpenRouter.`
     );
   }
-
-  // A base id such as "gemini-4-neon" stands for the listed "gemini-4-neon-high" and its siblings
-  const isOffered = (id: string) =>
-    offered.length === 0 || offered.some((listed) => listed === id || listed.startsWith(`${id}-`));
-
-  let model = options.model?.trim();
-  if (model && !isOffered(model)) {
-    // Asked for by name, so say no now instead of failing minutes into a run
-    throw new Error(
-      `The model "${model}" is not offered by agy for this sign-in. On offer: ${offered.join(", ")}.` +
-        (/neon/i.test(model) ? `\n${NEON_HELP}` : "")
-    );
-  }
-  if (!model) {
-    const fromEnv = env.FACTORY_MODEL?.trim();
-    const onOffer = fromEnv !== undefined && isOffered(fromEnv);
-    if (fromEnv && onOffer) {
-      model = fromEnv;
-    } else {
-      model = pickAgyModel(offered);
-      if (fromEnv) {
-        notes.push(
-          `FACTORY_MODEL=${fromEnv} is not offered by agy for this sign-in, so ${model} is used. Run \`agy models\` to see what is.`
-        );
-      }
-    }
-  }
-
-  return {
-    harness: new AgyHarness({ defaultModel: model, useSandbox: options.sandbox !== false }),
-    model,
-    notes,
-  };
+  return useAgy(offered);
 }

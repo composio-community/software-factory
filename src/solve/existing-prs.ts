@@ -175,6 +175,11 @@ export async function assessPr(params: {
   /** Git remote that serves pull request code as `pull/<number>/head`. Defaults to `origin`. */
   prRemote?: string;
   model?: string;
+  /**
+   * For repos whose full test command cannot run here: finds a narrower test command for the
+   * files a pull request touches. When given, it is used in place of `commands`.
+   */
+  scopedCommandFor?: (files: string[]) => Promise<string | null>;
 }): Promise<{ assessment: ExistingPr; costUsd: number; tokens: number }> {
   const { pr, repoPath } = params;
   const assessment: ExistingPr = {
@@ -246,17 +251,36 @@ export async function assessPr(params: {
     return done();
   }
 
+  let commands = params.commands;
+  let scoped: string | null = null;
+  if (params.scopedCommandFor) {
+    scoped = await params.scopedCommandFor(files);
+    if (!scoped) {
+      assessment.reasons.push(
+        "The repo's full test suite cannot be run here, and no narrower test command that passes was found, so it was not checked."
+      );
+      return done();
+    }
+    commands = [scoped];
+  }
+
   const checked = await verifyChange({
     repoPath,
     baseSha: params.baseSha,
     profile: params.profile,
-    commands: params.commands,
+    commands,
     fullPatch,
     testOnlyPatch,
+    testCommand: scoped ?? undefined,
     baselineSeconds: params.baselineSeconds,
   });
   assessment.verdict = checked.verdict;
   assessment.reasons.push(...checked.reasons);
+  if (scoped) {
+    assessment.reasons.push(
+      `Checked with \`${scoped}\`, since the repo's full test suite cannot be run here.`
+    );
+  }
 
   // A model's reading is only worth paying for when the tests already hold
   if (checked.verdict !== "verified" || !params.harness) return done();

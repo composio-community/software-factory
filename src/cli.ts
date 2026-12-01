@@ -278,6 +278,11 @@ async function offerPullRequest(params: {
     title: params.title,
     baseBranch: params.baseBranch,
   });
+  if (plan.blocked) {
+    console.log(chalk.yellow(`\nNot raising a pull request: ${plan.blocked}`));
+    logDim(`The fix is saved in ${plan.solutionDir}`);
+    return null;
+  }
   const from = plan.canPush
     ? `${plan.slug}, branch ${plan.branch}`
     : `your fork of ${plan.slug} (created under ${plan.login} if you have none), branch ${plan.branch}`;
@@ -287,10 +292,6 @@ async function offerPullRequest(params: {
   console.log(`  From:    ${from}`);
   console.log(`  Files:   ${plan.files.map((f) => f.path).join(", ")}`);
   console.log(`  Text:    ${path.join(plan.solutionDir, "PR_BODY.md")}`);
-  if (plan.aiPolicyMentions.length > 0) {
-    console.log(chalk.yellow("  This repo's contribution docs mention AI. Read them before you say yes:"));
-    for (const line of plan.aiPolicyMentions) console.log(chalk.yellow(`    ${line}`));
-  }
 
   if (!params.assumeYes) {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {

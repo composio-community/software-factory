@@ -165,7 +165,7 @@ export async function runAutoOnboard(options: OnboardOptions): Promise<OnboardRe
   const scan = await scanRepository(options.repoPath);
   const repoName = options.repoName ?? scan.repoName;
 
-  log(`Profiling ${repoName} with ${options.harness.name} (${model})...`);
+  log(`Profiling ${repoName} (${model})...`);
   const agentRes = await options.harness.run<unknown>({
     prompt: buildOnboardPrompt(scan),
     cwd: options.repoPath,
@@ -290,7 +290,7 @@ export async function runAutoOnboard(options: OnboardOptions): Promise<OnboardRe
 
         log(`  Verification failed at ${failedStage} stage.`);
         if (attempt <= maxRepairAttempts) {
-          log(`  Invoking ${options.harness.name} auto-repair (${model})...`);
+          log(`  Asking the model to repair the command (${model})...`);
           const repairRes = await options.harness.run<unknown>({
             prompt: buildRepairPrompt(profile, failedStage, failedCommand, combinedOutput),
             cwd: options.repoPath,
