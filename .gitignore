@@ -1,0 +1,18 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.npm-cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Data Software Factory writes when a local repo is onboarded in place
+.factory/
+
+# Logs and OS files
+*.log
+.DS_Store

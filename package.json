@@ -1,0 +1,61 @@
+{
+  "name": "software-factory",
+  "version": "0.1.0",
+  "description": "Test AI coding agents on a repo's own past issues, graded by the maintainers' tests, and work new issues into verified patches.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/composio-community/software-factory.git"
+  },
+  "homepage": "https://github.com/composio-community/software-factory#readme",
+  "bugs": {
+    "url": "https://github.com/composio-community/software-factory/issues"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "benchmark",
+    "evals",
+    "swe-bench",
+    "github",
+    "open-source",
+    "cli"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "software-factory": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@composio/core": "^0.32.0",
+    "chalk": "^5.4.1",
+    "commander": "^13.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
