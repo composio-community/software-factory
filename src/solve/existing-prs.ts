@@ -276,6 +276,25 @@ export async function assessPr(params: {
   return done(review.usage.cost_usd ?? 0, review.usage.total_tokens);
 }
 
+/** A pull request that was found but could not be run through the checks, with the reason. */
+export function uncheckedPr(pr: LinkedPr, reason: string): ExistingPr {
+  return {
+    number: pr.number,
+    title: pr.title,
+    url: pr.url,
+    author: pr.author,
+    draft: pr.draft,
+    changes_requested: pr.changesRequested,
+    claims_fix: pr.closesIssue,
+    verdict: "unchecked",
+    addresses_issue: null,
+    review_summary: "",
+    good_enough: false,
+    reasons: [reason],
+    changed_files: [],
+  };
+}
+
 /** One line per pull request saying how it did. Uses only text written by this tool. */
 export function describeExistingPr(pr: ExistingPr): string {
   const firstLines = pr.reasons.map((r) => r.split("\n")[0]).join(" ");

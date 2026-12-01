@@ -20,6 +20,7 @@ import {
   describeExistingPr,
   findOpenLinkedPrs,
   MAX_PRS_CHECKED,
+  uncheckedPr,
   type ExistingPr,
 } from "./existing-prs.js";
 import { verifyChange } from "./verify.js";
@@ -49,6 +50,12 @@ export interface SolveResult {
    * not run them (a repo with no test suite yet). Null when the repo's command covers them.
    */
   added_test_cmd: string | null;
+  /**
+   * False when the repo's full test command does not pass in a clean copy on this machine
+   * (a monorepo that needs tools you lack, say). The fix is then checked only with the
+   * narrower command in `added_test_cmd`, which the agent picks.
+   */
+  full_suite_usable: boolean;
   /** Open pull requests that refer to this issue, and how each did on the same checks. */
   existing_prs: ExistingPr[];
   solver_status: string;
@@ -219,6 +226,7 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     forbidden_files_touched: [],
     touched_build_config: [],
     added_test_cmd: null,
+    full_suite_usable: true,
     existing_prs: [],
     solver_status: "ERROR",
     cost_usd: null,
@@ -232,6 +240,11 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     result.duration_seconds = Math.round((Date.now() - started) / 100) / 10;
     return result;
   };
+  /** The commands a change must pass: the repo's own when usable, plus any the agent named. */
+  const checkCommands = (): string[] => [
+    ...(result.full_suite_usable ? commands : []),
+    ...(result.added_test_cmd ? [result.added_test_cmd] : []),
+  ];
   const newOutputDir = async (): Promise<string> => {
     const runId = `issue-${issue.number ?? "task"}-${Date.now().toString(36)}`;
     const dir = path.join(store.factoryDir, "solutions", runId);
@@ -259,15 +272,22 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     if (installRes && installRes.exitCode !== 0) {
       return finish("blocked", `Dependencies would not install: ${tail(installRes, 300)}`);
     }
-    const baseline = await runCheck(profile.test_cmd, sandboxDir);
-    if (checkStatus(baseline) !== "pass") {
-      return finish(
-        "blocked",
-        `The repo's own tests do not pass before any change (\`${profile.test_cmd}\`), so a fix could not be verified.`
+    // Many real repos cannot run their whole suite on a given machine: a monorepo that needs
+    // extra tools, a suite with tests tied to its own CI. That is no reason to give up. The
+    // fix is then checked with the tests for the code it touches, which the agent names.
+    if (profile.verified) {
+      const baseline = await runCheck(profile.test_cmd, sandboxDir);
+      result.full_suite_usable = checkStatus(baseline) === "pass";
+      baselineSeconds = baseline.durationSeconds;
+    } else {
+      // Onboarding already tried and could not get it to pass, so do not spend the time again
+      result.full_suite_usable = false;
+    }
+    if (!result.full_suite_usable) {
+      log(
+        `The repo's full test command (\`${profile.test_cmd}\`) does not pass in a clean copy here. The fix will be checked with the tests for the code it touches.`
       );
     }
-
-    baselineSeconds = baseline.durationSeconds;
 
     // 3. Open pull requests that already claim to fix the issue, held to the same checks
     let priorAttempts = "";
@@ -282,6 +302,12 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
         log(`Checking the ${MAX_PRS_CHECKED} newest.`);
       }
       for (const pr of linked.slice(0, MAX_PRS_CHECKED)) {
+        if (!result.full_suite_usable) {
+          result.existing_prs.push(
+            uncheckedPr(pr, "The repo's full test suite cannot be run here, so it was not checked.")
+          );
+          continue;
+        }
         log(`Checking #${pr.number} (${pr.title})...`);
         const { assessment, costUsd, tokens } = await assessPr({
           repoPath: options.repoPath,
@@ -333,7 +359,10 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
           await store.loadOverrides()
         ) +
         "\n\nAdd or update a test that fails before your fix and passes after it. A test for a hang or deadlock must fail quickly on the unfixed code: give it its own short timeout, and do not let its cleanup wait on the thing that is stuck. The change will be proposed to the maintainers, so keep it small and match the repository's style." +
-        `\n\nYour tests will be checked by running \`${profile.test_cmd}\`. If that command does not run the tests you add, for example because the repository has no test suite yet, set up the smallest standard way to run them and put this on the last line of your final message: \`Test command: <the command>\`. Leave that line out when the command above already runs them.` +
+        "\n\nYou have a limited budget. Reproduce the problem, write the fix and its test, check them, and stop. Do not explore edge cases the issue does not ask about." +
+        (result.full_suite_usable
+          ? `\n\nYour tests will be checked by running \`${profile.test_cmd}\`. If that command does not run the tests you add, for example because the repository has no test suite yet, set up the smallest standard way to run them and put this on the last line of your final message: \`Test command: <the command>\`. Leave that line out when the command above already runs them.`
+          : `\n\nThe repository's full test command (\`${profile.test_cmd}\`) does not pass in a clean checkout on this machine, so it cannot be used to check your work. Find the narrowest standard command that runs the whole test suite of the package or module you change, for example that package's own test script. Confirm it passes before you change anything, put your new test where it will run, and put this on the last line of your final message: \`Test command: <the command>\`. Without that line your fix cannot be verified.`) +
         "\n\nYour final message becomes the pull request description. Write two short paragraphs in plain prose: what was wrong, and what you changed. Leave out headings, the list of commands you ran and their results; verification is added separately." +
         priorAttempts,
       cwd: sandboxDir,
@@ -344,7 +373,7 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     });
     const declared = extractTestCommand(solverRes.response);
     agentSummary = declared.text;
-    if (declared.command && declared.command !== profile.test_cmd) {
+    if (declared.command && (declared.command !== profile.test_cmd || !result.full_suite_usable)) {
       result.added_test_cmd = declared.command;
     }
     result.solver_status = solverRes.status;
@@ -415,12 +444,17 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     result.reasons.push(
       `The change touches paths marked off-limits for this repo: ${result.forbidden_files_touched.join(", ")}.`
     );
+  } else if (!result.full_suite_usable && !result.added_test_cmd) {
+    status = "unproven";
+    result.reasons.push(
+      `The repo's full test command (\`${profile.test_cmd}\`) does not pass in a clean copy here, and the agent named no narrower command, so nothing could be run to check the change.`
+    );
   } else {
     const checked = await verifyChange({
       repoPath: options.repoPath,
       baseSha,
       profile,
-      commands: result.added_test_cmd ? [...commands, result.added_test_cmd] : commands,
+      commands: checkCommands(),
       fullPatch,
       testOnlyPatch: result.added_or_changed_tests.length > 0 ? testOnlyPatch : "",
       testCommand: result.added_test_cmd ?? undefined,
@@ -428,7 +462,11 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
     });
     status = checked.verdict;
     result.reasons.push(...checked.reasons);
-    if (result.added_test_cmd) {
+    if (!result.full_suite_usable) {
+      result.reasons.push(
+        `The repo's full test command (\`${profile.test_cmd}\`) does not pass in a clean copy on this machine, so this was checked with \`${result.added_test_cmd}\`, a narrower command the agent picked.`
+      );
+    } else if (result.added_test_cmd) {
       result.reasons.push(
         `The added tests are run with \`${result.added_test_cmd}\`, which this change sets up. The repo's own check (\`${profile.test_cmd}\`) does not run them.`
       );
@@ -457,7 +495,7 @@ export async function solveIssue(options: SolveOptions): Promise<SolveResult> {
       status,
       agentSummary,
       reasons: result.reasons,
-      commands: result.added_test_cmd ? [...commands, result.added_test_cmd] : commands,
+      commands: checkCommands(),
       changedFiles: result.changed_files,
       existingPrs: result.existing_prs,
       model,

@@ -12,6 +12,41 @@ import type {
 } from "./types.js";
 
 export const DEFAULT_OPENROUTER_MODEL = "google/gemini-4-neon";
+
+/**
+ * A reminder for an agent that is using up its budget. An agent left alone can spend a whole
+ * run reading and experimenting and never write the fix, so it is told once when a good
+ * part of the budget is gone and once more near the end. Returns null when nothing is due.
+ *
+ * The budget is the spend limit when there is one. Turns stand in for it otherwise.
+ */
+export function budgetNudge(state: {
+  spentUsd: number;
+  limitUsd: number;
+  turn: number;
+  filesEdited: number;
+  /** Which of the two reminders have gone out already. */
+  sent: ReadonlySet<"early" | "late">;
+}): { kind: "early" | "late"; text: string } | null {
+  const used = state.limitUsd > 0 ? state.spentUsd / state.limitUsd : state.turn / 100;
+  const percent = Math.round(used * 100);
+  if (!state.sent.has("late") && used >= 0.75) {
+    return {
+      kind: "late",
+      text:
+        state.filesEdited === 0
+          ? `[Budget notice: about ${percent}% of your budget is used and no file has changed. Make your best fix right now. A run that changes nothing counts as a failure.]`
+          : `[Budget notice: about ${percent}% of your budget is used. Finish up: run the tests once more and give your final message.]`,
+    };
+  }
+  if (!state.sent.has("early") && !state.sent.has("late") && used >= 0.4 && state.filesEdited === 0) {
+    return {
+      kind: "early",
+      text: `[Budget notice: about ${percent}% of your budget is used and you have not changed any file. You have explored enough. Write the fix now, then run the tests.]`,
+    };
+  }
+  return null;
+}
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1";
 const HARD_TURN_CEILING = 400;
 // One model call may think for a while, but a stalled connection must not hang the run
@@ -479,6 +514,8 @@ export class OpenRouterHarness implements AgentHarness {
     options.onEvent?.({ type: "init", message: `OpenRouter (${model})` });
 
     let lastText = "";
+    let filesEdited = 0;
+    const nudgesSent = new Set<"early" | "late">();
 
     // Even with no configured cap, stop a loop that could never end if the provider
     // does not report cost and so the spend guard has nothing to count.
@@ -592,6 +629,12 @@ export class OpenRouterHarness implements AgentHarness {
           options.cwd,
           options.policy
         );
+        if (
+          (tc.function.name === "edit_file" || tc.function.name === "write_file") &&
+          !result.output.startsWith("Permission denied")
+        ) {
+          filesEdited++;
+        }
         options.onEvent?.({
           type: "tool",
           toolName: tc.function.name,
@@ -602,6 +645,21 @@ export class OpenRouterHarness implements AgentHarness {
           tool_call_id: tc.id,
           content: result.output,
         });
+      }
+
+      if (options.policy === "implement") {
+        const nudge = budgetNudge({
+          spentUsd: usage.cost_usd ?? 0,
+          limitUsd: this.maxCostUsd,
+          turn,
+          filesEdited,
+          sent: nudgesSent,
+        });
+        if (nudge) {
+          nudgesSent.add(nudge.kind);
+          messages.push({ role: "user", content: nudge.text });
+          options.onEvent?.({ type: "status", message: nudge.text });
+        }
       }
 
       if (

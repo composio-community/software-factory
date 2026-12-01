@@ -21,6 +21,8 @@ export interface PatchCheck {
   stage: "apply" | "install" | "checks";
   timedOut: boolean;
   output: string;
+  /** How long the check commands took, added up. */
+  durationSeconds: number;
 }
 
 /** Runs the repo's checks in a clean copy of `baseSha` with `patch` applied. */
@@ -40,6 +42,7 @@ export async function checkPatch(params: {
         passed: false,
         stage: "apply",
         timedOut: false,
+        durationSeconds: 0,
         output: `The changes could not be applied to a clean checkout: ${patchRes.stderr || patchRes.stdout}`,
       };
     }
@@ -49,19 +52,28 @@ export async function checkPatch(params: {
         passed: false,
         stage: "install",
         timedOut: installRes.timedOut,
+        durationSeconds: 0,
         output: `Dependency install failed:\n${tail(installRes, 1500)}`,
       };
     }
     let output = "";
+    let durationSeconds = 0;
     for (const cmd of params.commands) {
       const res = await runCheck(cmd, sandboxDir, params.timeoutSeconds);
       output += `$ ${cmd}\n${tail(res, 2000)}\n`;
+      durationSeconds += res.durationSeconds;
       const status = checkStatus(res);
       if (status !== "pass") {
-        return { passed: false, stage: "checks", timedOut: status === "timeout", output: output.trim() };
+        return {
+          passed: false,
+          stage: "checks",
+          timedOut: status === "timeout",
+          durationSeconds,
+          output: output.trim(),
+        };
       }
     }
-    return { passed: true, stage: "checks", timedOut: false, output: output.trim() };
+    return { passed: true, stage: "checks", timedOut: false, durationSeconds, output: output.trim() };
   } finally {
     await cleanup();
   }
@@ -111,7 +123,10 @@ export async function verifyChange(params: {
   }
 
   // The added tests alone, without the fix, must not pass. Otherwise they prove nothing.
-  const limit = expectedFailureTimeoutSeconds(params.baselineSeconds);
+  // The run with the change just passed, so its length says how long a failing run may take
+  const limit = expectedFailureTimeoutSeconds(
+    Math.max(params.baselineSeconds, withChange.durationSeconds)
+  );
   const testsOnly = await checkPatch({
     ...base,
     patch: params.testOnlyPatch,

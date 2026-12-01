@@ -171,17 +171,26 @@ async function ensureOnboarded(
   repoName: string,
   harness: AgentHarness,
   model: string,
-  force = false
+  force = false,
+  /**
+   * The benchmark grades every case with the repo's full test command, so it needs that
+   * command to pass. Working an issue does not: it can check a fix with a narrower command.
+   */
+  needsFullSuite = true
 ): Promise<void> {
   const store = new FactoryStore(repoPath);
   if (!force && (await store.exists())) return;
   const res = await runAutoOnboard({ repoPath, repoName, harness, model, onLog: logDim });
   console.log("\n" + renderProfileCard(res.profile));
-  if (!res.profile.verified) {
+  if (res.profile.verified) return;
+  if (needsFullSuite) {
     throw new Error(
-      `Could not get ${repoName}'s tests running in the sandbox. Fix .factory/profile.json in ${repoPath} and re-run.`
+      `Could not get ${repoName}'s full test suite to pass in a clean copy, and the benchmark needs it. \`solve\` still works on this repo. To benchmark it, fix the test command in ${repoPath}/.factory/profile.json and run this again.`
     );
   }
+  logDim(
+    `${repoName}'s full test suite does not pass in a clean copy on this machine. That is common for large repos, and fixes will be checked with the tests for the code they touch.`
+  );
 }
 
 function printSolveResult(issueNumber: number, result: SolveResult): void {
@@ -390,7 +399,7 @@ program
       const slug = await getGitHubSlug(repoPath);
       if (!slug) throw new Error(`${repoName} has no GitHub remote, so there are no issues to watch.`);
       const { harness, model } = await resolveHarness(opts);
-      await ensureOnboarded(repoPath, repoName, harness, model);
+      await ensureOnboarded(repoPath, repoName, harness, model, false, false);
 
       const gateway = createComposioGateway();
       const { accountId } = await ensureGitHubConnection({
@@ -498,7 +507,7 @@ program
 
       const { harness, model } = await resolveHarness(opts);
       const { repoPath, repoName } = await resolveRepoPath(repo);
-      await ensureOnboarded(repoPath, repoName, harness, model);
+      await ensureOnboarded(repoPath, repoName, harness, model, false, false);
 
       const github = await resolveGitHubAccess();
       logDim(`GitHub lookups: ${github.label}.`);
